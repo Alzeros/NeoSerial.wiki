@@ -4,7 +4,8 @@
 - [首页](Home)
 - [快速上手](Getting-Started)
 - [用户指南](User-Guide)
-- [脚本序列](Script-Sequences)
+- [脚本面板与数据处理](Script-Sequences)
+- [短信工具](SMS-Tool)
 - [多窗口与连接归属](Multi-Window)
 
 **AI agent**

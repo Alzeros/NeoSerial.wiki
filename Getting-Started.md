@@ -12,25 +12,29 @@
 | 形态 | 文件名 | 说明 |
 |------|--------|------|
 | 安装包 | `NeoSerial_{版本}_x64-setup.exe` | NSIS 安装包，支持内置自动更新 |
-| 便携版 | `NeoSerial_{版本}_x64-portable.exe` | 裸 exe，免安装。与安装版是同一个二进制 |
+| 便携版 | `NeoSerial_{版本}_x64-portable.exe` | 裸 exe，与安装包同一个二进制 |
 
-平台：**Windows x64**。依赖系统的 WebView2（Win11 预装；Win10 若缺失需装一次 WebView2 Runtime）。安装包未做代码签名，SmartScreen 可能提示"未知发布者"。
+平台：**Windows x64**。依赖系统 WebView2（Win11 预装；Win10 缺了装一次 WebView2 Runtime）。安装包未做代码签名，SmartScreen 可能提示"未知发布者"。
 
-macOS / Linux 没有发布产物：代码里的配置路径、进程存活检测等按 Windows 写死（`%APPDATA%`、`OpenProcess`），在其它平台上会退化到当前目录等兜底行为。
+**便携模式**：exe 同目录放一个空文件 `neoserial.portable`（或设环境变量 `NEOSERIAL_DATA_DIR`），配置与缓存全落到 `<exe目录>\data\`，不往系统盘写。详见 [配置与文件 · 便携模式](Settings-and-Files#便携模式与数据目录)。
+
+macOS / Linux 没有发布产物：代码里的 overlapped I/O、`%APPDATA%` 路径、进程存活检测、DPAPI 凭据都按 Windows 实现。
 
 ## 第一次连接
 
-1. 插上设备，打开 NeoSerial。**端口下拉框**每 2 秒自动刷新（未连接时），拔插能即时看到变化。
-2. 选端口和波特率（默认 115200，数据位 8 / 无校验 / 1 停止位 / 无流控），点**连接**。
-3. 在底部输入框敲命令，`Enter` 发送。默认追加 `CRLF`（"回车换行"开关控制）。
-4. 收到的数据出现在中间的日志区。想看原始字节就勾**HEX显示**；模组吐中文就到设置 → 通用把文本编码改成 `UTF-8` 或 `GBK`。
+1. 插上设备，打开 NeoSerial。**端口下拉**每 2 秒自动刷新（未连接时）。
+2. 选端口和波特率（默认 115200、8 数据位、无校验、1 停止位、无流控），点**连接**。下拉只显示 COM 号，hover 才显示设备名（如 `USB-SERIAL CH340 (COM3)`）。
+3. 底部输入框敲命令，`Enter` 发送（默认追加 `CRLF`）。用中文输入法时注意：**组合状态下按 Enter 也会立即发送**（不是先上屏再发）。
+4. 收到的数据进中间日志区。看原始字节勾 **HEX显示**；模组吐中文改设置 → 通用 → 日志内容 → 文本编码。
 5. 要留证据：展开底部"▾ 文件发送 / 日志保存"，选路径 → 开始记录。
 
-常用的下一步：
+常用下一步：
 
-- 把反复要发的命令排进右侧 [脚本序列](Script-Sequences)，支持批量循环、行间延时、单行发送。
-- 同时调两个模组？点标题栏 `+` 开第二个窗口，各连一个端口，见 [多窗口](Multi-Window)。
-- 界面上每个开关的确切含义见 [用户指南](User-Guide)。
+- 反复要发的命令排进右侧 [快捷指令](Script-Sequences)，支持批量循环、行间延时、单行回车发送、INI 导入。
+- 按协议构造二进制帧 → 右侧"数据处理" → [帧构造器](Script-Sequences#数据处理帧构造器)。
+- 调试短信 → 右侧"数据处理" → [短信工具](SMS-Tool)。
+- 同时调多个模组 → 标题栏 `+` 开第二个窗口，见 [多窗口](Multi-Window)。
+- 想要后台常驻（关窗口不断连接）→ 设置 → 通用 → 后台与退出 → 打开"后台运行"。
 
 ## 接上 AI agent
 
@@ -40,9 +44,15 @@ MCP server 默认随应用启动，监听 `127.0.0.1:34594/mcp`。给 Claude Cod
 claude mcp add --transport http neoserial http://localhost:34594/mcp
 ```
 
-然后就可以让 agent 直接操作串口——它发的命令会显示在你的窗口里，你手动发的命令它也能读到。设置 → MCP 页可以看到本实例的实际端口（被占用时会自动递增）并一键复制上面的命令。
+agent 发的命令显示在你的窗口里，你手动发的命令它也能读到。设置 → 扩展 → MCP 可以：
 
-完整说明见 [MCP 集成](MCP-Integration)，工具清单见 [MCP 工具参考](MCP-Tools)。
+- 看实际监听端口（被占会自动 +1 最多 +20）
+- 一键复制上面的命令
+- 控制开关（改后重启生效）
+
+顺手开侧栏的"**MCP 日志**"tab（默认关），可以实时看 agent 调过哪些工具——排查它有没有按预期干活。
+
+agent 查 AT 指令语法的方法：不是凭记忆，而是 `kb_search` / `kb_get` 走本地缓存的指令库（设置 → 扩展 → 指令联想 里配好知识库后"刷新指令库"，agent 就查得到）。详见 [MCP 集成 · 知识库指令查询](MCP-Integration#知识库指令查询)。
 
 ## 从源码构建
 
@@ -50,17 +60,28 @@ claude mcp add --transport http neoserial http://localhost:34594/mcp
 
 ```bash
 npm install          # 前端依赖
-npm run tauri dev    # 开发模式（Vite + Cargo 一起起）
+npm run tauri dev    # 开发模式（Vite 5173 + Cargo）
 npm run tauri build  # 发布构建（生成 NSIS 安装包）
 ```
 
-`npm run tauri dev` 会在 5173 端口起 Vite（`strictPort`，端口被占直接失败而不是换端口），Rust 侧 debug 构建会自动打开 devtools。
+`5173` 是 `strictPort`，被占会直接失败而不是换端口。Rust 侧 debug 构建会自动打开 devtools。
+
+可选：**编译期注入默认知识库**（CI 已在用，本地内网也可用）：
+
+```bash
+$env:NEOSERIAL_KB_BASE_URL="http://kb.intranet:8200"
+$env:NEOSERIAL_KB_API_KEY="kb_xxxxxxxx"
+npm run tauri build
+```
+
+详见 [发布与自动更新 · 编译期注入知识库](Release-and-Update#维护者须知)。
 
 检查与测试：
 
 ```bash
-cargo test           # Rust 单元测试（src-tauri 下运行）
-npm run check        # Svelte / TypeScript 类型检查
+cargo test                # Rust 单元测试（275 个）
+npm run test:unit         # 前端纯函数单测（14 个文件）
+npm run check             # Svelte / TypeScript 类型检查
 ```
 
-更多目录结构与开发约定见 [开发指南](Development)。
+更多见 [开发指南](Development)。

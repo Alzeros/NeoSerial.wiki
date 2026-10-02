@@ -1,29 +1,29 @@
 # MCP 工具参考
 
-15 个工具，全部经 `http://localhost:34594/mcp`（默认端口）暴露。接入方式见 [MCP 集成](MCP-Integration)。
+19 个工具，全部经 `http://localhost:34594/mcp`（默认端口）暴露。接入方式见 [MCP 集成](MCP-Integration)。
 
 **通用约定**
 
-- 返回值是一段 JSON 文本，成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "error": "中文错误说明" }`。工具不走 MCP 协议级错误，agent 从结果文本里读可操作的错误信息。
-- 除 `list_ports` / `start_logging` / `stop_logging` / `get_settings` / `save_settings` 外，所有工具都需要 `port` 参数（如 `COM3`）。**没有"默认端口"**——多连接场景下必须显式指定。
+- 返回是一段 JSON 文本，成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "error": "中文错误说明" }`。不走 MCP 协议级 error，agent 从结果文本里读可操作的错误信息。
+- 除 `list_ports` / `start_logging` / `stop_logging` / `get_settings` / `save_settings` / `kb_search` / `kb_get` / `kb_manuals` 外都需 `port` 参数（如 `COM3`）。
 - 参数解析失败（缺字段、类型不对）也返回 `{ ok: false, error }`，不抛异常。
+- 阻塞操作（connect/disconnect/list_ports/send_file/start_logging/stop_logging/save_settings/kb_*）经 `spawn_blocking`，不会占死 tokio worker。
 
 | 工具 | 一句话 |
 |------|--------|
-| [`list_ports`](#list_ports) | 列可用串口 |
-| [`connect`](#connect) | 连接串口（已连则复用） |
-| [`disconnect`](#disconnect) | 断开指定端口 |
-| [`get_status`](#get_status) | 查连接状态 + 历史序号 |
-| [`send`](#send) | 发数据，不读 |
-| [`send_and_read`](#send_and_read) | 发数据并阻塞读响应 |
-| [`get_history_since`](#get_history_since) | 拉收发历史（带游标契约） |
-| [`reset_stats`](#reset_stats) | 清零收发字节统计 |
-| [`send_file`](#send_file) | 发送文件（二进制安全） |
-| [`start_logging`](#start_logging) / [`stop_logging`](#stop_logging) | 开始/停止存盘（全局） |
-| [`sequence_run`](#sequence_run) / [`sequence_stop`](#sequence_stop) | 跑/停脚本序列 |
-| [`get_settings`](#get_settings) / [`save_settings`](#save_settings) | 读/写配置 |
-
----
+| [`list_ports`](#listports) | 列可用串口 |
+| [`connect`](#connect) / [`disconnect`](#disconnect) | 连接/断开（已连则复用；波特率不一致报错） |
+| [`get_status`](#getstatus) | 连接状态 + Rx 序号 + CTS/DSR 电平 |
+| [`send`](#send) | 发数据（不读） |
+| [`send_and_read`](#sendandread) | 发数据并阻塞读响应 |
+| [`get_history_since`](#gethistorysince) | 拉收发历史（游标契约） |
+| [`reset_stats`](#resetstats) | 清零累计字节 |
+| [`send_file`](#sendfile) | 发送文件（等真正写完才返回） |
+| [`start_logging`](#startlogging) / [`stop_logging`](#stoplogging) | 开始/停止存盘（全局） |
+| [`sequence_run`](#sequencerun) / [`sequence_stop`](#sequencestop) | 跑/停脚本序列 |
+| [`get_sequence_status`](#getsequencestatus) | 查序列运行状态 |
+| [`get_settings`](#getsettings) / [`save_settings`](#savesettings) | 读/写配置 |
+| [`kb_search`](#kbsearch) / [`kb_get`](#kbget) / [`kb_manuals`](#kbmanuals) | 知识库指令查询（只读本地缓存） |
 
 ## list_ports
 
@@ -33,7 +33,7 @@
 { "ok": true, "ports": ["COM3", "COM7"] }
 ```
 
-列的是系统当前可用串口，不含"是否已被 NeoSerial 连接"的信息——那个查 `get_status`。
+列的是系统当前可用串口，不含"是否已被 NeoSerial 连接"。
 
 ## connect
 
@@ -41,22 +41,27 @@
 |------|------|------|------|------|
 | `port` | string | ✓ | — | 如 `COM3` |
 | `baud_rate` | integer | ✓ | — | 如 `115200` |
-| `data_bits` | `Five`\|`Six`\|`Seven`\|`Eight` | | `Eight` | |
+| `data_bits` | `Five`\|`Six`\|`Seven`\|`Eight` | | `Eight` | 大小写不敏感 |
 | `parity` | `None`\|`Odd`\|`Even` | | `None` | |
 | `stop_bits` | `1`\|`2` | | `1` | |
-| `flow_control` | `None`\|`Software`\|`Hardware` | | `None` | |
+| `flow_control` | `None`\|`Software`\|`Hardware` | | `None` | 硬件流控时另启 CTS/DSR 监视 |
 
 ```json
-{ "ok": true, "mode": "independent" }
+{ "ok": true, "mode": "overlapped", "reused": false, "baud": 115200, "owner": null }
 ```
 
-`mode` 是连接模式：`independent`（读写各持一个句柄，无锁）或 `shared`（`try_clone` 失败后的降级模式）。
+`mode` 取值：
 
-**复用语义**：该端口已被 GUI 或前次 MCP 连接且仍存活时，直接返回 `ok`，**不重开串口、不报冲突**——此时传入的 `baud_rate` 等参数不生效，实际参数仍是原连接的。要改参数必须先 `disconnect`。
+- `overlapped` — Windows 原生 overlapped I/O（读写独立句柄，无锁）
+- `independent` — 非 Windows 时 `try_clone()` 成功后的独立句柄模式
+- `shared` — 克隆失败后的降级共享模式（读写互斥）
+- `reused` — 连接被复用时（与 `reused: true` 同现）
 
-其它端口正在打开中时返回 `端口 X 正在连接中,请稍后重试`。端口被系统占用时返回 `端口被占用,可能上次连接未完全释放,请稍后重试`。
+`reused: true` 时传入的串口参数不生效（`baud` 返回的是该连接**实际**在跑的值），`owner` 为 `"gui"` 或 `"agent"` 表示建立方。
 
-agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示成待接管 chip。
+**波特率不一致即报错**：复用场景下传入的 `baud_rate` 与实际不符 → 返回错误并提示先 `disconnect`。防"按错波特率排查串口"的坑。
+
+agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号显示待接管 chip。
 
 ## disconnect
 
@@ -68,7 +73,7 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示�
 { "ok": true }
 ```
 
-断开的是整条连接——GUI 窗口同样会显示断开。端口本来就没连时也返回 `ok`（幂等）。
+断开是整条连接——GUI 窗口同样显示断开。端口本来就没连时也返回 `ok`。断开会先唤醒正在跑的序列（标记 `aborted`）。
 
 ## get_status
 
@@ -84,13 +89,17 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示�
   "baud": 115200,
   "tx_bytes": 128,
   "rx_bytes": 4096,
-  "seq": 87
+  "seq": 87,
+  "cts": true,
+  "dsr": false
 }
 ```
 
-未连接时 `connected: false`，其余字段为 `null`，`seq: 0`。注意 `ok` 恒为 `true`——"没连接"不是错误。
+未连接时 `connected: false`、其余字段 null、`seq: 0`。`ok` 恒 true——"没连接"不是错误。
 
-`seq` 是该连接收发历史的当前最大序号（tx 与 rx 共用同一计数器）。开始跟踪一段输出前先取它当基准。
+`cts` / `dsr` 只在**硬件流控**且有查询句柄时有值，否则为 null。非 Windows 平台恒为 null。
+
+`seq` 是该连接收发历史的当前最大序号（tx/rx 共用计数器）。跟踪一段输出前用它当基准。
 
 ## send
 
@@ -105,79 +114,63 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示�
 { "ok": true, "sent": true }
 ```
 
-`is_hex: true` 时 `text` 按十六进制解析：空白随意（`"41 54"` 与 `"4154"` 等价），大小写不敏感，长度必须偶数，非法字符报错。`text` 为空时仍会发出行尾（`ending: "Crlf"` → 发 `\r\n`）。
+`is_hex: true` 时 `text` 按 hex 解析（空白随意、大小写不敏感、长度必须偶数）。`text` 为空时仍会发出行尾。
 
-`sent: true` 表示已入写队列并完成回显，不代表字节已物理发出。
+`sent: true` 表示已入写队列并完成回显——**不代表字节已物理发出**。
 
 ## send_and_read
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|------|------|------|------|------|
-| `port` | string | ✓ | — | |
-| `text` | string | ✓ | — | |
-| `timeout_ms` | integer | ✓ | — | 静默间隙超时（ms），最小 50 |
-| `ending` | `Cr`\|`Lf`\|`Crlf`\|`None` | | `Crlf` | |
-| `is_hex` | boolean | | `false` | |
+| 参数 | 类型 | 必填 | 默认 |
+|------|------|------|------|
+| `port` | string | ✓ | — |
+| `text` | string | ✓ | — |
+| `timeout_ms` | integer | ✓ | — |
+| `ending` | | | `Crlf` |
+| `is_hex` | boolean | | `false` |
 
 ```json
-{
-  "ok": true,
-  "sent": true,
-  "responses": ["AT", "OK"],
-  "timed_out": true,
-  "seq0": 12,
-  "seq1": 14
-}
+{ "ok": true, "sent": true, "responses": ["AT", "OK"], "timed_out": true, "seq0": 12, "seq1": 14 }
 ```
 
-**超时是静默间隙，不是总时长**：每收到一行就重置计时，只有连续 `timeout_ms` 没有新行才返回。所以持续输出的设备会让这次调用阻塞远超 `timeout_ms`。`timed_out: true` 是正常结束路径（等到静默了），不是失败信号；判断"设备没回"要看 `responses` 是否为空。
+**静默间隙超时**：每收到一行重置计时，连续 `timeout_ms` 无新行才返回。持续输出的设备会让实际阻塞远超 `timeout_ms`。`timed_out: true` 是正常结束路径。
 
-- `responses` 只含 Rx 行；`is_hex: true` 时每行返回 hex dump。
-- `seq0` 是发送前的基准序号，`seq1` 是结束时的游标——想接着追后续输出，用 `seq1` 调 `get_history_since`。
-- 期间该端口被 `disconnect`：历史不再更新，本次调用静默超时返回空 `responses`，不会卡死。
+- `responses` 只含 Rx 行。
+- `seq0` 发送前基准、`seq1` 结束时游标——接着追后续用 `get_history_since(seq=seq1)`。
 - `timeout_ms` 小于 50 会被抬到 50。
+- 期间该端口被 `disconnect`：历史静默，超时返回空 `responses`，不卡死。
 
 ## get_history_since
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|------|------|------|------|------|
-| `port` | string | ✓ | — | |
-| `seq` | integer | ✓ | — | 返回 `seq >` 此值的行 |
-| `max_lines` | integer | | 不限 | 最多返回行数，**保留最旧**的那批 |
-| `is_hex` | boolean | | `false` | `true` 返回 hex dump |
+| 参数 | 类型 | 必填 | 默认 |
+|------|------|------|------|
+| `port` | string | ✓ | — |
+| `seq` | integer | ✓ | — |
+| `max_lines` | integer | | 不限 |
+| `is_hex` | boolean | | `false` |
 
 ```json
 {
   "ok": true,
   "lines": [
-    { "dir": "tx", "text": "AT",  "index": 13, "seq": 13 },
-    { "dir": "rx", "text": "OK",  "index": 14, "seq": 14 }
+    { "dir": "rx", "text": "OK", "ts": "12:34:56.789", "ts_ms": 1755600000000, "index": 13, "seq": 13 }
   ],
-  "latest_seq": 14,
+  "latest_seq": 13,
   "truncated": false,
   "dropped": false
 }
 ```
 
-`dir` 为 `rx` 或 `tx`。`index` 是本次连接期间的行号（开端口 = 1，tx/rx 共用；连接前的旧数据按返回顺序回填），`seq` 是全局游标空间里的序号——**做游标只能用 `seq` / `latest_seq`，不能用 `index`**。
+`dir` 为 `rx` 或 `tx`。每行带**时间戳**（`ts` 字符串 + `ts_ms` Unix 毫秒）。`index` 是本次连接的行号（tx/rx 共用），`seq` 是全局游标序号——**游标只能用 `seq`**。
 
 ### 游标契约
 
-三个字段各自解决一个具体的坑，把它们当协议对待：
+- **`latest_seq` 是本次返回的最后一行的 seq**，不是全量最大序号。被 `max_lines` 截断时只推进到已返回的末行。始终把它当下次 `seq`。
+- **`truncated: true`** = 还有更多行被挡住，立刻用新 `latest_seq` 再拉直到 `false`。
+- **`dropped: true`** = 游标后有行已被 10,000 行容量挤出，这段历史不完整。
 
-- **`latest_seq` 是本次实际返回的最后一行的 seq**，不是全量最大序号。被 `max_lines` 截断时它只推进到已返回的末行——若返回全量最大值，被截掉的那批行会被游标跳过而永久丢失。始终把 `latest_seq` 当下次查询的 `seq`。
-- **`truncated: true`** = 还有更多新行被 `max_lines` 挡住。立刻用新 `latest_seq` 再拉一次，直到 `false`。
-- **`dropped: true`** = 游标之后有行已被 10,000 行容量挤出、取不回来。这段历史有空洞，别当完整流用。
+极端 `max_lines: 0`：一行不返回、`latest_seq` 原地不动（= 传入 `seq`），不吞掉历史。
 
-极端情况 `max_lines: 0`：一行都不返回，`latest_seq` 原地不动（等于传入的 `seq`），不会吞掉历史。
-
-端口未连接时返回 `{ ok: false, lines: [], latest_seq: 0, truncated: false, dropped: false }`。
-
-### 读到空文本？
-
-默认 `is_hex: false` 返回的是 ASCII 文本，而 ASCII 化会**丢弃**所有非可打印字节（含 CR/LF 与高位字节）。纯二进制/hex 数据在这个模式下就是一串空字符串——改传 `is_hex: true`。
-
-关闭"记录发送"（`ui.log_send=false`）时不会有任何 `dir: "tx"` 的行。
+端口未连接返回 `{ ok: false, lines: [], latest_seq: 0, truncated: false, dropped: false }`。
 
 ## reset_stats
 
@@ -185,76 +178,49 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示�
 |------|------|------|
 | `port` | string | ✓ |
 
-```json
-{ "ok": true }
-```
-
-清零该连接的 `tx_bytes` / `rx_bytes`。端口未连接时返回 `{ ok: false }`（无 `error` 字段）。
+清零 `tx_bytes` / `rx_bytes`。端口未连接返回 `{ ok: false }`（无 `error`）。
 
 ## send_file
 
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `port` | string | ✓ | |
-| `path` | string | ✓ | 文件**绝对路径** |
+| 参数 | 类型 | 必填 |
+|------|------|------|
+| `port` | string | ✓ |
+| `path` | string | ✓ |
 
-```json
-{ "ok": true, "sent": 20480 }
-```
+绝对路径。返回 `{ "ok": true, "sent": 20480 }`。
 
-二进制安全，1024 字节分块塞进写队列，`sent` 是入队字节数。空文件返回 `sent: 0`。适合固件/烧录场景。与 GUI 的文件发送不同，MCP 侧不发进度事件。
+1024 字节分块入写队列，`sent` = 实际写进驱动的总字节数。**等写线程把最后一块真正写完才返回**——`sent` 是"驱动已收下"的量，不是塞入队列的量。某块写失败后同一文件余下的块直接丢弃，返回里带"已写出 x/y 字节"。
 
 ## start_logging
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `path` | string | | 传则**新建/覆盖**该文件；不传则续写上次路径；无上次路径则生成默认路径 |
+| `path` | string | | 传则新建/**覆盖**；不传则续写上次路径；无上次路径则 `%LOCALAPPDATA%\neoserial\logs\<时间戳>.log` |
 
 ```json
-{ "ok": true, "path": "C:\\Users\\me\\AppData\\Roaming\\neoserial\\logs\\20260820_213500.log" }
+{ "ok": true, "path": "C:\\...\\logs\\20260820_213500.log" }
 ```
 
-存盘是**全局**的：所有连接的收发进同一文件，与 GUI 的存盘开关共享同一份状态（agent 开了存盘，GUI 上也是开着的）。默认目录 `%APPDATA%\neoserial\logs\`，文件名 `YYYYMMDD_HHMMSS.log`。
-
-该目录不会自动创建——首次用默认路径且目录不存在时会返回 `启动日志失败: ...`，先手动建目录或显式传一个已存在目录下的 `path`。
-
-存盘格式见 [配置与文件 · 存盘格式](Settings-and-Files#存盘格式)。
+存盘是**全局**的，所有连接收发进同一文件，与 GUI 的存盘开关共享状态。
 
 ## stop_logging
 
-无参数。
-
-```json
-{ "ok": true }
-```
-
-停止后不清空"上次路径"，所以下一次不传 `path` 的 `start_logging` 会续写同一文件。
+无参数。停止后不清"上次路径"，下一次不传 `path` 的 `start_logging` 会续写同一文件。停止时把 BufWriter 缓冲写完再返回。
 
 ## sequence_run
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|------|------|------|------|------|
-| `port` | string | ✓ | — | |
-| `commands` | array | ✓ | — | 命令数组，见下 |
-| `run_count` | integer | ✓ | — | 循环次数 |
-| `loop_interval` | integer | | `0` | 轮间隔 ms |
+| 参数 | 类型 | 必填 | 默认 |
+|------|------|------|------|
+| `port` | string | ✓ | — |
+| `commands` | array | ✓ | — |
+| `run_count` | integer | ✓ | — |
+| `loop_interval` | integer | | `0` |
 
-`commands[]` 每项：
+`commands[]`：`{ command, hex=false, enter=true, delay_ms=0 }`。delay_ms 是该行发出后的延时。
 
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|------|------|------|------|------|
-| `command` | string | ✓ | — | 命令内容 |
-| `hex` | boolean | | `false` | 按 hex 解析 |
-| `enter` | boolean | | `true` | 追加 CRLF |
-| `delay_ms` | integer | | `0` | 该行发出后的延时 |
+**立即返回，序列在后台线程跑**——不等跑完。要确认进度用 `get_sequence_status` 或 `get_history_since`。
 
-```json
-{ "ok": true }
-```
-
-**立即返回，序列在后台线程跑**——不等跑完。要确认结果就用 `get_history_since` 跟历史，或用 `get_status` 看字节数。
-
-同一端口不能并发跑两份序列（报 `该端口序列已在运行`）；不同端口可以各跑一份。hex 解析失败的行会被当成空数据跳过，不中断整个序列。
+同端口不并发跑两份（报"该端口序列已在运行"）。hex 解析失败的行当空数据跳过。**主动断开或拔线都会让序列立即中止**。
 
 ## sequence_stop
 
@@ -262,38 +228,100 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏显示�
 |------|------|------|
 | `port` | string | ✓ |
 
+协作式停止：先置标志并**立即唤醒** delay 睡眠，线程在下一条命令边界退出（当前这条仍会发出）。端口未连接报错；未在跑序列返回 `ok`（幂等）。
+
+## get_sequence_status
+
+| 参数 | 类型 | 必填 |
+|------|------|------|
+| `port` | string | ✓ |
+
 ```json
-{ "ok": true }
+{ "ok": true, "running": false, "completed": true, "current_index": 4, "total": 8 }
 ```
 
-停止是协作式的：序列线程在下一条命令边界检查后退出，因此可能还会发出当前这条。端口未在跑序列时也返回 `ok`（幂等）；端口未连接则报错。
+`current_index` 0-based，中止时停在最后发出的那条。`completed: true` 表示正常跑完；中止时是 `false`。
 
 ## get_settings
+
+无参数。返回完整 `Settings` 对象（不含 `command_index.api_key`——那个 Key 在 DPAPI 加密凭据文件里，不下发）。
+
+字段清单见 [配置与文件](Settings-and-Files#settingsjson)。
+
+## save_settings
+
+| 参数 | 类型 | 必填 |
+|------|------|------|
+| `settings` | object | ✓ |
+
+**整份提交**（不是增量）：先 `get_settings` 拿原值改完回传，否则缺字段被默认值覆盖。其内部走 `merge_backend_owned` 保住 `tray_hint_shown` 等后端私有字段；改 `ui.background_mode` 立即生效（不用重启）；对 `history_limit` 调小立即裁剪历史。保存后广播 `settings-changed`，其它窗口刷新。
+
+部分项改后需重启应用：`mcp.auto_start`、`mcp.port`。
+
+## kb_search
+
+| 参数 | 类型 | 必填 | 默认 |
+|------|------|------|------|
+| `query` | string | ✓ | — |
+| `limit` | integer | | `10`（1–50） |
+
+多关键词空格分隔、全命中。匹配指令名/中文名/摘要。
+
+```json
+{
+  "ok": true,
+  "total": 3,
+  "items": [
+    { "command": "AT+CSQ", "name": "信号质量查询", "manual": "SIM7600 AT指令集", "page_no": 52, "also_in_count": 1 }
+  ]
+}
+```
+
+`also_in_count` 是本指令在其它手册里也出现的次数（不含主记录这本）。缓存空时 `ok:false`，文案区分"未配置"和"还没刷新过"。
+
+## kb_get
+
+| 参数 | 类型 | 必填 |
+|------|------|------|
+| `command` | string | ✓ |
+
+```json
+{
+  "ok": true,
+  "command": "AT+CSQ",
+  "name": "信号质量查询",
+  "syntax": ["AT+CSQ", "+CSQ: <rssi>,<ber>", "OK"],
+  "parameters": [{ "name": "rssi", "required": true, "description": "信号强度" }],
+  "example": "AT+CSQ\\r\\n+CSQ: 21,99\\r\\nOK",
+  "summary": "查询信号质量",
+  "manual": "SIM7600 AT指令集",
+  "page_no": 52,
+  "also_in": [
+    { "manual": "EC800 指令手册", "page_no": 18, "name": "...", "syntax": [...], "parameters": [...], "example": "..." }
+  ]
+}
+```
+
+`also_in` 每项**带自己那本的完整语法/参数/示例**（不是只报名字）。找不到时 `ok:false` 提示改用 `kb_search`。
+
+## kb_manuals
 
 无参数。
 
 ```json
-{ "ok": true, "settings": { "version": 1, "serial_defaults": { ... }, "ui": { ... }, "mcp": { ... } } }
+{
+  "ok": true,
+  "fetched_at": "2026-08-20T13:45:00Z",
+  "manuals": [
+    { "id": 12, "title": "SIM7600 AT指令集", "cached_commands": 380, "server_commands": 380, "cmd_status": "done", "groups": ["SIM76 系列"] }
+  ]
+}
 ```
 
-返回完整 `Settings` 对象，字段清单见 [配置与文件](Settings-and-Files#settingsjson)。
-
-## save_settings
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `settings` | object | ✓ | **完整** Settings 对象 |
-
-```json
-{ "ok": true }
-```
-
-不是增量更新：先 `get_settings` 拿原值，改需要的字段再整体回传，否则缺字段会被默认值覆盖。写入 `%APPDATA%\neoserial\settings.json`。
-
-部分项改后需重启应用才生效（`mcp.auto_start`、`mcp.port`）。改动不会自动推送到已打开的 GUI 界面。
+`cached_commands` 是本地缓存条数、`server_commands` 是服务器报告的条数——两者不一致说明上次那本没拉全，提示去单本刷新。
 
 ## 相关页面
 
-- [MCP 集成](MCP-Integration) — 接入、发现、共享连接语义
+- [MCP 集成](MCP-Integration) — 接入、发现、共享连接语义、工作流
 - [配置与文件](Settings-and-Files)
 - [架构 · per-connection 收发历史](Architecture#per-connection-收发历史)

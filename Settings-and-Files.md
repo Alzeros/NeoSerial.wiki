@@ -1,24 +1,53 @@
 # 配置与文件
 
-NeoSerial 的全部持久化状态都在 `%APPDATA%\neoserial\` 下（Windows 自用，路径解析读环境变量 `APPDATA`；读不到时回退到进程当前目录）。
+数据分两处：**配置目录**（默认 `%APPDATA%\neoserial`）放配置与用户内容，**缓存目录**（默认 `%LOCALAPPDATA%\neoserial`）放可重建或体积大的东西——后者不跟着漫游用户配置文件同步。设置 → 扩展 → 指令联想 → 知识库服务器里显示当前两个目录，可一键打开。
 
-| 文件 | 内容 |
-|------|------|
-| `settings.json` | 串口默认值、UI 偏好、命令组、错误关键词、波特率预设、主题、MCP 设置 |
-| `sequence.json` | 脚本序列（模块/页签/命令，防抖自动保存） |
-| `mcp-registry.json` | 多实例注册表：pid / MCP 端口 / 连接快照 / 心跳（供 agent 发现） |
-| `logs\` | 默认存盘目录 |
-| `settings.json.bad` | 配置解析失败时的原文件备份 |
+| 文件 | 位置 | 内容 |
+|------|------|------|
+| `settings.json` | 配置目录 | 串口默认值、UI 偏好、错误关键词、波特率预设、主题、MCP 设置、指令联想（知识库地址、参与手册、弹出门槛、发送历史留存上限）、窗口位置 |
+| `sequence.json` | 配置目录 | 脚本序列（模块/页签/命令）+ 数据处理（帧构造器配置与模板），防抖自动保存 |
+| `send-history.json` | 配置目录 | 发送历史，留存上限可配（默认 200） |
+| `kb-credential.dat` | 配置目录 | 用户填的知识库 API Key，DPAPI（当前 Windows 用户）加密。**不进 settings.json** |
+| `command-index.json` | 缓存目录 | 知识库指令缓存，可重建 |
+| `logs\` | 缓存目录 | 日志默认存盘目录 |
+| `mcp-registry.json` | **固定** `%APPDATA%\neoserial\` | 多实例注册表：pid / MCP 端口 / 连接快照 / 心跳（便携模式下仍写这个固定位置，详见下文） |
+| `settings.json.bad` | 配置目录 | 配置解析失败时的原文件备份 |
+| `settings.json.bak.pre-secret` | 配置目录 | 旧版明文 api_key 迁移前的备份 |
 
+- [便携模式与数据目录](#便携模式与数据目录)
 - [settings.json](#settingsjson)
+- [kb-credential.dat 与编译期注入](#kb-credentialdat-与编译期注入)
 - [配置损坏与迁移](#配置损坏与迁移)
 - [sequence.json](#sequencejson)
 - [存盘格式](#存盘格式)
 - [时间戳](#时间戳)
 
+## 便携模式与数据目录
+
+`config/mod.rs` 按这个优先级决定数据落哪：
+
+1. **环境变量 `NEOSERIAL_DATA_DIR`** — 设了就以它为根（空串按没设处理）
+2. **便携标记** — exe 同目录有空文件 `neoserial.portable`，根 = `<exe目录>\data\`
+3. **系统标准位置** — 配置 `%APPDATA%\neoserial`，缓存 `%LOCALAPPDATA%\neoserial`
+
+非标准位置（前两种）下，结构是**单根**：配置直接放根目录、缓存放 `根\cache\`、WebView2 数据放 `根\webview2\`。标准位置则分散在两个 LOCALAPPDATA 系目录。
+
+注意三个例外：
+
+- **mcp-registry.json 不跟便携走**——它是 agent 找 MCP 端口的汇合点，必须在众所周知的固定位置 `%APPDATA%\neoserial\`。便携模式除它之外不碰系统盘。
+- **默认日志目录**跟随缓存目录（`local_dir()\logs`），所以便携模式下是 `data\cache\logs\`，不是 `data\logs\`。
+- 便携版与安装版是同一二进制；便携模式纯粹由标记文件触发，不需要单独构建。
+
 ## settings.json
 
-`version` 当前为 `1`。保存是全量覆盖写（非原子写：`create_dir_all` + `write`）。
+`version` 当前为 `1`。保存是**先写 `settings.json.tmp` 再 rename** 的原子写（断电不留半个 JSON）。顶层段：
+
+### window
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `width` / `height` | `1100` / `720` | 窗口尺寸（注：与 tauri.conf.json 的初始值 1216/800 是两套——这个是用户拖动后保存下来的） |
+| `x` / `y` | `100` / `80` | 位置 |
 
 ### serial_defaults
 
@@ -30,110 +59,200 @@ NeoSerial 的全部持久化状态都在 `%APPDATA%\neoserial\` 下（Windows �
 | `stop_bits` | `One` | `One` / `Two` |
 | `flow_control` | `None` | `None` / `Software` / `Hardware` |
 
-`last_port`（默认 `""`）记住上次连接的端口，下次启动时端口下拉框默认选它。
+`last_port`（默认 `""`）记住上次连接的端口。
 
 ### ui
 
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
+这是最长的一段，分组列：
+
+**显示**
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
 | `display_mode` | `Ascii` | `Ascii` / `Hex` |
-| `line_ending` | `Crlf` | 发送时追加的行尾：`None` / `Cr` / `Lf` / `Crlf` |
-| `auto_scroll` | `true` | 日志自动滚到最新 |
-| `ring_buffer_capacity` | `5000` | 日志区保留行数上限 |
-| `show_timestamp` | `true` | 显示时间戳（同时影响存盘格式） |
-| `show_line_index` | `false` | 显示行号（本次连接期间的 index） |
+| `line_ending` | `Crlf` | 发送行尾：`None` / `Cr` / `Lf` / `Crlf` |
+| `show_timestamp` | `true` | 时间戳（同步影响存盘） |
+| `show_line_index` | `false` | 行号 |
 | `log_send` | `true` | 记录发送。**关掉后 Tx 不回显、不进 MCP 历史、不落盘** |
-| `log_font_size` | `14` | 日志区字号 |
-| `log_line_height` | `1.6` | 日志区行高 |
-| `log_dir_label` | `"short"` | `short` = `[Tx]`/`[Rx]`；`full` = `[发送]`/`[接收]`（存盘同步） |
-| `log_font_latin` | `"default"` | 日志区英文字体族，或任意 CSS `font-family` 值 |
-| `log_font_cjk` | `"default"` | 中文字体族，`default` = 跟随英文 |
-| `text_encoding` | `Ascii` | `Ascii` / `Utf8` / `Gbk`，解码在前端用 `TextDecoder` 做，切换零 IPC |
+| `log_dir_label` | `"short"` | `Tx`/`Rx` vs `发送`/`接收` |
+| `log_font_size` | `14` | 日志区字号 px |
+| `log_line_height` | `1.6` | 行高倍数 |
+| `log_font_latin` / `log_font_cjk` | `"default"` | 日志区英/中字体 |
+| `text_encoding` | `Ascii` | `Ascii` / `Utf8` / `Gbk` |
+| `auto_scroll` | `true` | 自动滚到最新（搜索时暂停） |
+| `ring_buffer_capacity` | `5000` | 日志区保留行数上限（1000–100000） |
 
-### command_groups / error_keywords
+**快捷指令编辑区**
 
-`command_groups` 是"组 → 命令项"两级结构，默认一个名为 `默认` 的组，含四条示例：
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `qc_font_size` | `13` | 字号 |
+| `qc_input_height` | `28` | 输入框高度 px |
+| `qc_row_gap` | `4` | 行距 px |
+| `qc_font_family` | `"default"` | 字体 |
 
-| label | content | mode | 行尾 |
-|-------|---------|------|------|
-| AT | `AT` | Ascii | Crlf |
-| CSQ | `AT+CSQ` | Ascii | Crlf |
-| Reset | `AT+CFUN=1,1` | Ascii | Crlf |
-| HEX5A | `5A A5 01 02` | Hex | None |
+**发送**
 
-`error_keywords` 默认 `["ERROR", "FAIL", "+CME ERROR", "+CMS ERROR"]`，本意是让命中的 Rx 行在日志区标红（大小写不敏感、仅匹配 Rx 方向）。**当前版本这个高亮不生效**：构造日志行时没有把关键词传进去，所有行都判为非错误，界面上也没有编辑关键词的入口。见 [用户指南 · 已知限制](User-Guide#已知限制)。
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `send_halfwidth_punct` | `true` | 发送前把中文标点换成半角（`，。！？；：（）` → `,.!?;:()`） |
+| `background_mode` | `false` | 后台运行（托盘常驻）。**改后立即生效**，不用重启 |
+
+**侧栏 tab**
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `show_suggest_tab` | `true` | 显示"指令查询"侧栏 |
+| `show_mcp_tab` | **`false`** | 显示"MCP 日志"侧栏（默认关） |
+| `show_data_tab` | `true` | 显示"数据处理"侧栏 |
+| `hidden_data_tools` | `[]` | 数据处理模块里**单独**隐藏哪些子工具（`frame_builder` / `codec` / `sms`） |
+
+**短信**
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `sms_default_smsc` | `""` | 默认短信中心 |
+| `sms_default_encoding` | `auto` | `auto` / `gsm7` / `ucs2` |
+| `sms_default_validity_period` | `null` | TP-VP 字节；`null` = 不携带 |
+
+**帧构造器**
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `hidden_data_fill_patterns` | `[]` | 在帧构造器的数据填充下拉里隐藏哪些模式 |
+| `hidden_checksum_algorithms` | `[]` | 在校验算法下拉里隐藏哪些算法 |
+
+**后端私有**
+
+| 字段 | 说明 |
+|------|------|
+| `tray_hint_shown` | 后端持有：首次收后台是否已发过通知。`patch_settings` 不允许前端改它 |
+
+### error_keywords
+
+`["ERROR", "FAIL", "+CME ERROR", "+CMS ERROR"]`，仅判 Rx 行、大小写不敏感。设置 → 通用里可编辑；改后 reader 每秒重取，不用重连。命中即整行高亮。
+
+### command_groups
+
+`命令组 → 命令项`两级，默认一个 `默认` 组含 4 条示例（`AT` / `AT+CSQ` / `AT+CFUN=1,1` / hex `5A A5 01 02`）。
 
 ### presets
 
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
-| `baud_rates` | `[9600, 115200, 921600]` | 追加到连接栏波特率下拉的自定义预设 |
-| `theme` | `"preset-1"` | 四套主题：`preset-1` … `preset-4` |
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `baud_rates` | `[9600, 115200, 921600]` | 连接栏波特率下拉里追加的预设 |
+| `theme` | `"preset-1"` | `preset-1` ~ `preset-4` 或 `custom` |
+| `custom_theme` | `{}` | 自定义主题编辑器输出（BTreeMap<key,color>） |
 
 ### mcp
 
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
-| `auto_start` | `true` | 启动时自动起 MCP server。**改后需重启应用** |
-| `port` | `34594` | 首选端口；被占时向上递增最多 20 个。**改后需重启应用并重新 `claude mcp add`** |
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `auto_start` | `true` | **改后需重启应用** |
+| `port` | `34594` | 首选端口，被占时向上最多 +20。**改后需重启并重新 `claude mcp add`** |
+
+### command_index
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `base_url` | `""` | 知识库地址。**空串 = 用编译期注入值或"未配置"**；`skip_serializing_if` 空串——settings.json 里根本不出现这个字段 |
+| `disabled_doc_ids` | `[]` | 不参与联想的手册 id 列表 |
+| `auto_refresh` | `true` | 启动时自动刷新 |
+| `suggest_enabled` | `true` | 联想总开关 |
+| `suggest_min_chars` | `2` | 弹候选的最少输入（按 `suggest_ignore_at_prefix` 决定是否忽略 `AT+` 前缀） |
+| `suggest_ignore_at_prefix` | `true` | 算长度时忽略 `AT+` 前缀 |
+| `suggest_max_manual` | `20` | 手册候选上限 |
+| `suggest_max_history` | `10` | 历史候选上限（0 = 不出历史） |
+| `history_limit` | `200` | send-history.json 留存上限（50–1000） |
+
+**没有 `api_key` 字段**——Key 存 `kb-credential.dat`（DPAPI 加密）。旧版 settings.json 里的明文 `api_key` 会在启动时被自动迁移出去（见下文"配置损坏与迁移"）。
+
+## kb-credential.dat 与编译期注入
+
+用户填的 Key 走 `config/secret.rs`：DPAPI（CryptProtectData，绑当前 Windows 用户）加密后写 `kb-credential.dat`，原子 tmp+rename。三大原则：
+
+- **不进 settings.json**——那份会下发前端、会被 agent 的 `get_settings` 读到、还整份落盘
+- **前端只拿到"是否已配置"**，永远拿不到 Key 本身
+- MCP `get_settings` 返回的 command_index 里也不回显 Key
+
+**编译期注入**：构建时设 `NEOSERIAL_KB_BASE_URL` / `NEOSERIAL_KB_API_KEY`，`build.rs` 声明 `rerun-if-env-changed`，`settings.rs` 用 `option_env!` 读作**运行时兜底**。注入值不写进 settings.json、不下发给界面，设置页只显示"已内置(留空即用)"。用户填了就以用户值为准，清空输入框 = 回到内置值。详见 [发布与自动更新 · 编译期注入知识库](Release-and-Update#维护者须知)。
 
 ## 配置损坏与迁移
 
-加载 `settings.json` 的顺序：
+加载 `settings.json` 失败的分级回退（`config/settings.rs`）：
 
-1. 文件不存在 → 用默认配置（不备份、不落盘）。
-2. 按当前格式解析成功 → 用它。
-3. 失败则试旧格式（`quick_commands` 时代的结构）并迁移：旧命令逐条转成 `CommandItem`（`enabled: true`）塞进名为 `默认` 的单个组；UI 的新增字段取默认值；`version` 保留旧值不升。
-4. 两种格式都解析失败 → 把原文件**重命名**为 `settings.json.bad`，然后用默认配置继续跑。
+1. 文件不存在 → 用默认配置，不报错不备份。
+2. 按当前格式解析 → 用它。
+3. 失败则试旧格式（`quick_commands` 时代的结构）迁移成 `CommandItem` 数组塞进 `默认` 组。
+4. 都失败 → 原文件重命名为 `settings.json.bad`，用默认配置跑。
 
-`.bad` 备份是逐字保留的原文件，配置写错了想找回内容就看它。注意第 4 步不会立刻写回默认配置——下一次保存才会落盘。
+`patch_settings` 的深合并：
 
-`presets` 与 `mcp` 两节标了 `serde(default)`，所以缺这两节的旧配置文件不会解析失败。
+- 以后端内存态为底（不是前端快照）递归按键合并。
+- 对象深合并，**数组与标量整体替换**——波特率列表、手册排除名单都是"整份提交"。
+- 合并结果反序列化失败（类型错、端口越界如 70000）→ 拒绝，内存与磁盘都不动。
+- `tray_hint_shown` 与 `version` 后端私有，patch 改不了。
+
+**启动时的自动迁移**（`config/migrate.rs` 的 `run_once()`，跑在 `Settings::load` 之前）：
+
+1. **缓存搬家**——旧版把 `command-index.json` 放在配置目录，新版本搬到缓存目录（跨盘时回复制+删除再删源）。
+2. **明文 api_key 加密**——旧版 settings.json 里的 `command_index.api_key` → 写 `kb-credential.dat`（DPAPI 加密）→ 重写 settings.json 抹掉明文。重写前备份为 `settings.json.bak.pre-secret`。若明文恰好等于编译期注入的 Key，就只抹键不重建凭据。
+3. **旧 WebView2 备份清扫**——扫两个可能的 WebView2 profile 目录，删掉超过 7 天的 `EBWebView.bak.{unix秒}` 备份。
 
 ## sequence.json
 
-脚本序列的自动保存文件，结构是 `ScriptModule[]`（模块 → 页签 → 命令行）。前端数据变化时防抖自动保存，不需要手动选路径。
+`ScriptModule[]`（模块 → 页签/工具 → 配置/命令行）。自动保存防抖 800ms，保存后广播 `sequence-changed` 事件（带来源 label）让其它窗口 reload。
 
-保存后会广播 `sequence-changed` 事件（带来源窗口 label），其它窗口收到就 reload——多窗口下 A 窗口改了快捷指令，B 窗口不会拿旧数据把它覆盖回去。
+结构预览：
 
-旧格式（裸 `ScriptPage[]`）由前端在加载时检测并包进默认模块，不需要手工转换。另存/手动加载走 `save_sequence_config` / `load_sequence_config`，路径任选。
+```json
+[
+  { "id": "quick_commands", "name": "快捷指令", "type": "quick_commands",
+    "pages": [{ "name": "Page0", "commands": [{ "command": "...", "hex": false, "enter": true, "delay_ms": 0, "comment": "...", "enabled": true }] }] },
+  { "id": "data_processing", "name": "数据处理", "type": "data_processing",
+    "tools": [
+      { "type": "frame_builder", "config": { ... }, "templates": [ ... ] },
+      { "type": "codec", "config": { "operation": "text_to_hex", "format": "text", "input": "" } },
+      { "type": "sms", "config": { ... } }
+    ] }
+]
+```
+
+旧格式（裸 `ScriptPage[]`）由前端在加载时检测并包进默认模块。另存/手动加载走 `save_sequence_config` / `load_sequence_config`，路径任选。
 
 ## 存盘格式
 
-存盘是**全局单份**的：所有连接的收发都进同一个文件（独立线程 + `BufWriter`，每行 flush，崩溃不丢行）。
+存盘是**全局单份**：所有连接的收发进同一个文件（独立线程 + 8KB `BufWriter`，50ms 空闲 flush，停止时最多等 2s 把缓冲写完）。
 
-每行的格式：
+每行格式（`util/log_format.rs`）：
 
 ```
-#{行号} {时间戳} {方向标签} {内容}
+[#N ]HH:MM:SS.mmm [Tx|发送] 内容
 ```
 
-- 行号只在 `show_line_index` 有值时出现（旧数据 `line_index=0` 不加前缀）。
-- 时间戳受 `show_timestamp` 控制，格式 `HH:MM:SS.mmm`。
-- 方向标签跟随 `log_dir_label`：`[Tx]`/`[Rx]` 或 `[发送]`/`[接收]`。
-- 内容：HEX 模式写 hex dump；否则写可见 ASCII——不可打印字节转 `\xHH`（大写十六进制），但 **CR/LF 不转义**（行尾换行是行结构的一部分）。
+- `#N` = 本次连接的行号（`show_line_index` 开启时才有）。
+- 时间戳跟随 `show_timestamp`。
+- 方向标签跟随 `log_dir_label`。
+- ASCII 内容：0x20–0x7E 原样、**CR/LF 不转义**（行结构一部分）、其余控制字节 `\xHH`（大写 hex）。HEX 显示时写 `41 54` 空格分隔。
 - `log_send=false` 时 Tx 行整行不写。
 
 文件行为：
 
 | 调用方式 | 行为 |
 |----------|------|
-| 指定路径 | 新建/**覆盖**该文件 |
-| 不指定路径、有上次路径 | 续写上次文件 |
-| 不指定路径、无上次路径 | 新建 `%APPDATA%\neoserial\logs\YYYYMMDD_HHMMSS.log` |
-
-停止存盘不会清掉"上次路径"，所以再次开始（不指定路径）是续写同一个文件。
-
-`logs\` 目录不会自动创建——首次用默认路径且目录不存在时会报 `启动日志失败: ...`。手动建一次即可。
+| 指定路径 | 新建/**覆盖**（GUI 选路径或 agent 的 `start_logging { path }`） |
+| 不指定路径 | 续写上次文件；没上次路径则新建 `logs\YYYYMMDD_HHMMSS.log` |
+| 停止 | 不清"上次路径"，下次开始是续写；同时把 `BufWriter` 缓冲写完再返回 |
 
 ## 时间戳
 
-时间戳固定 **UTC+8**，不读系统时区（本机自用的取舍）。日志行用 `HH:MM:SS.mmm`，默认日志文件名用 `YYYYMMDD_HHMMSS`。跨时区使用需要改 `util/time_fmt.rs` 里的偏移常量并重新构建。
+时间戳固定 **UTC+8**，不读系统时区（本机自用的取舍，`util/time_fmt.rs:5` 的 `TZ_OFFSET_HOURS = 8`）。日志行 `HH:MM:SS.mmm`、默认文件名 `YYYYMMDD_HHMMSS.log`。跨时区使用需要改这个常量并重新构建。
 
-同一个 `read` 批次内的所有行共用一个时间戳，让一批输出（例如一份 `help` 列表）整体一致，不会各行跳动。
+同一个 `read` 批次内的所有行共用一个时间戳——一份多行输出（如 `help` 列表）整体一致，不会各行跳动。
 
 ## 相关页面
 
 - [用户指南](User-Guide) — 这些设置在界面上的位置
-- [MCP 集成](MCP-Integration) — `mcp` 节与注册表
+- [MCP 集成](MCP-Integration) — MCP 节与注册表
+- [发布与自动更新](Release-and-Update) — 编译期注入与 secrets
 - [开发指南](Development)
