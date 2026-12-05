@@ -8,7 +8,7 @@
 
 ## 检查更新
 
-设置 → 关于 → 更新卡。**手动触发**，不会每次打开设置就去请求（国内访问 GitHub 不稳定）。
+标题栏右上/左侧更新提醒与设置 → 关于 → 更新卡共用 `updater` 状态。**默认开启自动检查**（`updater.auto_check = true`，按约 24 小时周期检查，可忽略或延后某版本提醒）；同时支持在设置 → 关于 → 更新卡里**手动检查更新**以及开关自动检查。
 
 状态流转（`src/components/UpdaterCard.svelte`）：
 
@@ -37,21 +37,21 @@ idle → checking → available   → downloading(N%) → installing → 自动�
 
 ```bash
 # 三处版本号保持一致：package.json / src-tauri/Cargo.toml / src-tauri/tauri.conf.json
-git tag v0.3.8
-git push origin v0.3.8
+git tag v0.3.12
+git push origin v0.3.12
 ```
 
 workflow 只由 `push` tag `v*` 触发（没有手动触发入口），两个 job：
 
 **`publish`**（`windows-latest`，单平台，无构建矩阵）
 
-checkout → Node 20（npm cache）→ Rust stable + `x86_64-pc-windows-msvc` target → cargo 缓存 → `npm ci` → `tauri-apps/tauri-action@v0`：
+checkout → Node 24（npm cache）→ Rust stable + `x86_64-pc-windows-msvc` target → cargo 缓存 → `npm ci` → 三道构建前校验（`npm run check`、`npm run test:unit`、`cargo test --manifest-path src-tauri/Cargo.toml --lib --locked`）→ `tauri-apps/tauri-action@v0`：
 
-- `tagName: v__VERSION__`、`releaseName: NeoSerial v__VERSION__`、release body 由 workflow 里硬编码的功能列表段填（每次发布前手工更新）
+- `tagName: v__VERSION__`、`releaseName: NeoSerial v__VERSION__`、release body 由 workflow 里硬编码的功能列表段填（当前包含日志体验 / 帧构造器 / 下载说明，每次发布前手工更新）
 - `releaseDraft: false`、`prerelease: false`
 - `includeUpdaterJson: true` + `updaterJsonPreferNsis: true` → 自动生成 `latest.json`，下载链接指向 NSIS 安装包
 
-之后一步 pwsh 脚本把 `src-tauri/target/release/neoserial.exe` 复制为 `NeoSerial_{版本}_x64-portable.exe`（找不到就 `throw`），用 `softprops/action-gh-release@v2` 追加上传到同一个 release。
+之后两步分别打包并上传 `frontend-symbols/` 为 `NeoSerial-frontend-symbols.zip`（同时保存一份 90 天的 workflow artifact），再由 pwsh 脚本把 `src-tauri/target/release/neoserial.exe` 复制为 `NeoSerial_{版本}_x64-portable.exe`（找不到就 `throw`），用 `softprops/action-gh-release@v2` 追加上传到同一个 release。
 
 **`mirror`**（`needs: publish`，`ubuntu-latest`，`continue-on-error: true`）
 
@@ -66,6 +66,7 @@ checkout → Node 20（npm cache）→ Rust stable + `x86_64-pc-windows-msvc` ta
 | `NeoSerial_{版本}_x64-setup.exe` | NSIS 安装包，也是 updater 的下载目标 |
 | `NeoSerial_{版本}_x64-setup.exe.sig` | minisign 签名 |
 | `NeoSerial_{版本}_x64-portable.exe` | 便携版裸 exe，**与安装版是同一个二进制** |
+| `NeoSerial-frontend-symbols.zip` | 前端诊断 `.map` 与 `manifest.json` 符号包（由 `scripts/build-frontend.mjs` 生成，用于还原线上报错栈） |
 | `latest.json` | updater 清单 |
 
 便携版依赖系统 WebView2（Win11 预装，Win10 缺了装一次），前端 dist 已嵌进 exe。安装包**未做 Authenticode 代码签名**（`certificateThumbprint: null`），SmartScreen 会提示未知发布者；minisign 签名只用于 updater 校验，与系统签名是两件事。
@@ -101,7 +102,7 @@ CI 从同名 GitHub Secret 取值，**没配这两个 secret 时也能构建**�
 
 **版本号三处一致**
 
-`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 当前都为 `0.3.7`。`tauri-action` 用 `tauri.conf.json` 的 version，但三处同步是发版前的基本卫生。
+`package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json` 当前都为 `0.3.12`。`tauri-action` 用 `tauri.conf.json` 的 version，但三处同步是发版前的基本卫生。
 
 **Windows DPI manifest**
 
@@ -110,7 +111,7 @@ CI 从同名 GitHub Secret 取值，**没配这两个 secret 时也能构建**�
 **发版前检查**
 
 - 三处版本号一致
-- `cargo test` / `npm run test:unit` / `npm run check` 通过（CI 里**没有**测试 job，也没有 PR / push-to-branch 的 workflow，只有 tag 触发的发布流水线）
+- `cargo test` / `npm run test:unit` / `npm run check` 通过（CI 在 tag 触发的发布流水线**内**跑三道校验：`npm run check`、`npm run test:unit`、`cargo test --manifest-path src-tauri/Cargo.toml --lib --locked`；仍没有独立的 test job，也没有 PR / push-to-branch 的 workflow）
 - 改过 updater 公钥/endpoint 的话，注意旧版本客户端仍用它们内置的旧公钥校验
 
 ## 相关页面

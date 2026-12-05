@@ -1,6 +1,6 @@
 # 配置与文件
 
-数据分两处：**配置目录**（默认 `%APPDATA%\neoserial`）放配置与用户内容，**缓存目录**（默认 `%LOCALAPPDATA%\neoserial`）放可重建或体积大的东西——后者不跟着漫游用户配置文件同步。设置 → 扩展 → 指令联想 → 知识库服务器里显示当前两个目录，可一键打开。
+数据分两处：**配置目录**（默认 `%APPDATA%\neoserial`）放配置与用户内容，**缓存目录**（默认 `%LOCALAPPDATA%\neoserial`）放可重建或体积大的东西——后者不跟着漫游用户配置文件同步。设置 → 通用 → 数据目录里显示当前两个目录，可一键打开。
 
 | 文件 | 位置 | 内容 |
 |------|------|------|
@@ -42,6 +42,18 @@
 
 `version` 当前为 `1`。保存是**先写 `settings.json.tmp` 再 rename** 的原子写（断电不留半个 JSON）。顶层段：
 
+### updater
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `auto_check` | `true` | 启动后是否定期自动检查更新 |
+| `last_check_at` | `0` | 上次检查的 Unix 秒时间戳 |
+| `checked_version` | `""` | 执行该次检查时的当前应用版本 |
+| `available_version` | `""` | 最近发现的新版本号 |
+| `release_notes` | `""` | 新版本发布说明 |
+| `ignored_version` | `""` | 已选择忽略的版本号 |
+| `snoozed_version` / `snooze_until` | `""` / `0` | 延后提醒的版本与截止时间戳 |
+
 ### window
 
 | 字段 | 默认值 | 说明 |
@@ -79,8 +91,10 @@
 | `log_line_height` | `1.6` | 行高倍数 |
 | `log_font_latin` / `log_font_cjk` | `"default"` | 日志区英/中字体 |
 | `text_encoding` | `Ascii` | `Ascii` / `Utf8` / `Gbk` |
-| `auto_scroll` | `true` | 自动滚到最新（搜索时暂停） |
-| `ring_buffer_capacity` | `5000` | 日志区保留行数上限（1000–100000） |
+| `auto_scroll` | `true` | 启动时初始自动跟随状态（运行时可通过搜索/上滚或工具栏开关暂停与恢复） |
+| `pause_follow_on_scroll` | `false` | 上滚日志区时自动暂停跟随 |
+| `ring_buffer_capacity` | `5000` | 日志区保留行数上限（1000–10000） |
+| `log_buffer_max_bytes` | `4194304` | 日志区原始数据缓存上限（4 MiB，范围 1–16 MiB） |
 
 **快捷指令编辑区**
 
@@ -96,16 +110,25 @@
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `send_halfwidth_punct` | `true` | 发送前把中文标点换成半角（`，。！？；：（）` → `,.!?;:()`） |
-| `background_mode` | `false` | 后台运行（托盘常驻）。**改后立即生效**，不用重启 |
+| `background_mode` | `false` | 托盘常驻（后台运行）。**改后立即生效**，不用重启 |
 
-**侧栏 tab**
+**主界面功能区与侧栏 tab**
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
+| `show_log_tools` | `false` | 是否显示日志筛选工具条 |
+| `show_file_log_panel` | `true` | 是否显示底部文件发送 / 日志保存折叠区 |
 | `show_suggest_tab` | `true` | 显示"指令查询"侧栏 |
 | `show_mcp_tab` | **`false`** | 显示"MCP 日志"侧栏（默认关） |
 | `show_data_tab` | `true` | 显示"数据处理"侧栏 |
 | `hidden_data_tools` | `[]` | 数据处理模块里**单独**隐藏哪些子工具（`frame_builder` / `codec` / `sms`） |
+
+**编解码**
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `codec_default_encoding` | `utf8` | 编解码工具默认文本编码（`utf8` / `gbk` / `utf16le` / `utf16be`） |
+| `hidden_codec_operations` | `[]` | 在编解码处理方式下拉里隐藏哪些操作（`text_to_hex` / `hex_to_text` 固定保留） |
 
 **短信**
 
@@ -130,7 +153,7 @@
 
 ### error_keywords
 
-`["ERROR", "FAIL", "+CME ERROR", "+CMS ERROR"]`，仅判 Rx 行、大小写不敏感。设置 → 通用里可编辑；改后 reader 每秒重取，不用重连。命中即整行高亮。
+`["ERROR", "FAIL", "+CME ERROR", "+CMS ERROR"]`，仅判 Rx 行、大小写不敏感。设置 → 日志 → 错误关键词里可编辑；改后 reader 每秒重取，不用重连。命中即整行高亮。
 
 ### command_groups
 
@@ -169,7 +192,7 @@
 
 ## kb-credential.dat 与编译期注入
 
-用户填的 Key 走 `config/secret.rs`：DPAPI（CryptProtectData，绑当前 Windows 用户）加密后写 `kb-credential.dat`，原子 tmp+rename。三大原则：
+用户填的 Key 走 `config/secret.rs`：DPAPI（`CryptProtectData`，绑当前 Windows 用户并附带固定熵 `b"neoserial.kb.credential.v1"`）加密后写 `kb-credential.dat`，原子 tmp+rename。三大原则：
 
 - **不进 settings.json**——那份会下发前端、会被 agent 的 `get_settings` 读到、还整份落盘
 - **前端只拿到"是否已配置"**，永远拿不到 Key 本身
@@ -195,7 +218,7 @@
 
 **启动时的自动迁移**（`config/migrate.rs` 的 `run_once()`，跑在 `Settings::load` 之前）：
 
-1. **缓存搬家**——旧版把 `command-index.json` 放在配置目录，新版本搬到缓存目录（跨盘时回复制+删除再删源）。
+1. **缓存搬家**——旧版把 `command-index.json`（及 `command-index.json.bad`）放在配置目录，新版本搬到缓存目录（跨盘时回复制+删除再删源）。
 2. **明文 api_key 加密**——旧版 settings.json 里的 `command_index.api_key` → 写 `kb-credential.dat`（DPAPI 加密）→ 重写 settings.json 抹掉明文。重写前备份为 `settings.json.bak.pre-secret`。若明文恰好等于编译期注入的 Key，就只抹键不重建凭据。
 3. **旧 WebView2 备份清扫**——扫两个可能的 WebView2 profile 目录，删掉超过 7 天的 `EBWebView.bak.{unix秒}` 备份。
 
@@ -227,13 +250,14 @@
 每行格式（`util/log_format.rs`）：
 
 ```
-[#N ]HH:MM:SS.mmm [Tx|发送] 内容
+#N [Tx|发送] HH:MM:SS.mmm | 内容
 ```
 
-- `#N` = 本次连接的行号（`show_line_index` 开启时才有）。
+- `#N` = 本次连接的行号（实时收发均从 1 起递增写入，**不受界面 `show_line_index` 开关控制**；仅旧数据或 `line_index=0` 时不加前缀）。
+- 方向标签在时间戳**前面**，跟随 `log_dir_label`（`Tx`/`Rx` 或 `发送`/`接收`）。
 - 时间戳跟随 `show_timestamp`。
-- 方向标签跟随 `log_dir_label`。
-- ASCII 内容：0x20–0x7E 原样、**CR/LF 不转义**（行结构一部分）、其余控制字节 `\xHH`（大写 hex）。HEX 显示时写 `41 54` 空格分隔。
+- 元数据与正文之间用 ` | ` 分隔；内容为空时不留孤立的 ` | `。
+- ASCII 内容：0x20–0x7E 原样、**行尾 CR/LF 先裁掉**（行内 CR/LF 原样保留）、其余控制字节 `\xHH`（大写 hex）。实际存盘固定按此 ASCII 可见形式写出，不受界面「HEX显示」切换影响。
 - `log_send=false` 时 Tx 行整行不写。
 
 文件行为：
@@ -241,14 +265,14 @@
 | 调用方式 | 行为 |
 |----------|------|
 | 指定路径 | 新建/**覆盖**（GUI 选路径或 agent 的 `start_logging { path }`） |
-| 不指定路径 | 续写上次文件；没上次路径则新建 `logs\YYYYMMDD_HHMMSS.log` |
+| 不指定路径 | 续写上次文件；没上次路径则新建 `logs\neoserial_YYYYMMDD_HHMMSS.log` |
 | 停止 | 不清"上次路径"，下次开始是续写；同时把 `BufWriter` 缓冲写完再返回 |
 
 ## 时间戳
 
-时间戳固定 **UTC+8**，不读系统时区（本机自用的取舍，`util/time_fmt.rs:5` 的 `TZ_OFFSET_HOURS = 8`）。日志行 `HH:MM:SS.mmm`、默认文件名 `YYYYMMDD_HHMMSS.log`。跨时区使用需要改这个常量并重新构建。
+时间戳固定 **UTC+8**，不读系统时区（本机自用的取舍，`util/time_fmt.rs:5` 的 `TZ_OFFSET_HOURS = 8`）。日志行 `HH:MM:SS.mmm`、默认文件名 `neoserial_YYYYMMDD_HHMMSS.log`。跨时区使用需要改这个常量并重新构建。
 
-同一个 `read` 批次内的所有行共用一个时间戳——一份多行输出（如 `help` 列表）整体一致，不会各行跳动。
+reader 对**每一行独立取时间戳**（约 0.5μs/行）——一份多行输出（如 `help` 列表）各行时间戳会不同，这样才看得出各行到达的精确时序。
 
 ## 相关页面
 

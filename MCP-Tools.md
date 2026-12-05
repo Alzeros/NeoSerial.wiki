@@ -1,29 +1,31 @@
 # MCP 工具参考
 
-19 个工具，全部经 `http://localhost:34594/mcp`（默认端口）暴露。接入方式见 [MCP 集成](MCP-Integration)。
+19 个工具，全部经 `http://127.0.0.1:34594/mcp`（默认端口）暴露。接入方式见 [MCP 集成](MCP-Integration)。
 
 **通用约定**
 
-- 返回是一段 JSON 文本，成功 `{ "ok": true, ... }`，失败 `{ "ok": false, "error": "中文错误说明" }`。不走 MCP 协议级 error，agent 从结果文本里读可操作的错误信息。
+- 返回同时提供 `content[0].text`（JSON 字符串）与 `structuredContent`（同构 JSON 对象），成功 `{ "ok": true, ... }`，业务失败 `{ "ok": false, "error": "中文错误说明" }` 且标记 `isError: true`。**业务失败**不走 MCP 协议级 error，agent 从结果里读可操作的错误信息。
+- 每个工具都在 `tools/list` 中声明了 `inputSchema`、`outputSchema` 与 `annotations`（`2026-07-28` 响应还附带 `ttlMs: 0`、`cacheScope: "private"`）。
 - 除 `list_ports` / `start_logging` / `stop_logging` / `get_settings` / `save_settings` / `kb_search` / `kb_get` / `kb_manuals` 外都需 `port` 参数（如 `COM3`）。
-- 参数解析失败（缺字段、类型不对）也返回 `{ ok: false, error }`，不抛异常。
+- 参数解析失败（缺字段、类型不对）或工具名不认识，返回 **JSON-RPC 协议级错误 `-32602`（Invalid params）**，没有工具 result——只有业务失败才落到 `{ ok: false, error }` 的结果文本里。
 - 阻塞操作（connect/disconnect/list_ports/send_file/start_logging/stop_logging/save_settings/kb_*）经 `spawn_blocking`，不会占死 tokio worker。
+- **并发上限**：普通请求最多 **32** 并发，另有 **4** 个专用槽位留给轻量诊断与紧急恢复工具（`list_ports` / `get_status` / `get_sequence_status` / `disconnect` / `sequence_stop`）；超过上限回 **HTTP 429** + `Retry-After: 1`（文案"MCP 服务忙..."）。
 
 | 工具 | 一句话 |
 |------|--------|
-| [`list_ports`](#listports) | 列可用串口 |
+| [`list_ports`](#list_ports) | 列可用串口 |
 | [`connect`](#connect) / [`disconnect`](#disconnect) | 连接/断开（已连则复用；波特率不一致报错） |
-| [`get_status`](#getstatus) | 连接状态 + Rx 序号 + CTS/DSR 电平 |
+| [`get_status`](#get_status) | 连接状态 + Rx 序号 + CTS/DSR 电平 |
 | [`send`](#send) | 发数据（不读） |
-| [`send_and_read`](#sendandread) | 发数据并阻塞读响应 |
-| [`get_history_since`](#gethistorysince) | 拉收发历史（游标契约） |
-| [`reset_stats`](#resetstats) | 清零累计字节 |
-| [`send_file`](#sendfile) | 发送文件（等真正写完才返回） |
-| [`start_logging`](#startlogging) / [`stop_logging`](#stoplogging) | 开始/停止存盘（全局） |
-| [`sequence_run`](#sequencerun) / [`sequence_stop`](#sequencestop) | 跑/停脚本序列 |
-| [`get_sequence_status`](#getsequencestatus) | 查序列运行状态 |
-| [`get_settings`](#getsettings) / [`save_settings`](#savesettings) | 读/写配置 |
-| [`kb_search`](#kbsearch) / [`kb_get`](#kbget) / [`kb_manuals`](#kbmanuals) | 知识库指令查询（只读本地缓存） |
+| [`send_and_read`](#send_and_read) | 发数据并阻塞读响应 |
+| [`get_history_since`](#get_history_since) | 拉收发历史（游标契约） |
+| [`reset_stats`](#reset_stats) | 清零累计字节 |
+| [`send_file`](#send_file) | 发送文件（等真正写完才返回） |
+| [`start_logging`](#start_logging) / [`stop_logging`](#stop_logging) | 开始/停止存盘（全局） |
+| [`sequence_run`](#sequence_run) / [`sequence_stop`](#sequence_stop) | 跑/停脚本序列 |
+| [`get_sequence_status`](#get_sequence_status) | 查序列运行状态 |
+| [`get_settings`](#get_settings) / [`save_settings`](#save_settings) | 读/写配置 |
+| [`kb_search`](#kb_search) / [`kb_get`](#kb_get) / [`kb_manuals`](#kb_manuals) | 知识库指令查询（只读本地缓存） |
 
 ## list_ports
 
@@ -125,7 +127,7 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
 | `port` | string | ✓ | — |
 | `text` | string | ✓ | — |
 | `timeout_ms` | integer | ✓ | — |
-| `ending` | | | `Crlf` |
+| `ending` | `Cr`\|`Lf`\|`Crlf`\|`None` | | `Crlf` |
 | `is_hex` | boolean | | `false` |
 
 ```json
@@ -138,6 +140,14 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
 - `seq0` 发送前基准、`seq1` 结束时游标——接着追后续用 `get_history_since(seq=seq1)`。
 - `timeout_ms` 小于 50 会被抬到 50。
 - 期间该端口被 `disconnect`：历史静默，超时返回空 `responses`，不卡死。
+
+**取消语义**：客户端发取消通知、或（2026-07-28 新版客户端）直接断开连接，都会取消本次调用，此时返回 `ok:false`（`timed_out: false`）并额外带 `cancelled` / `retryable` / `error` 三个字段：
+
+```json
+{ "ok": false, "sent": true, "responses": ["AT"], "timed_out": false, "seq0": 12, "seq1": 13, "cancelled": true, "retryable": false, "error": "已发送后被取消:命令可能已被设备接收,不要重发;用 get_history_since(COM3, 13) 续读已到达的数据" }
+```
+
+命令**可能已被设备接收**——`retryable:false` 时不要重发，用 `get_history_since(port, seq1)` 续读已到达的数据。发送前就被取消时是 `sent:false`、`retryable:true`。
 
 ## get_history_since
 
@@ -187,18 +197,20 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
 | `port` | string | ✓ |
 | `path` | string | ✓ |
 
-绝对路径。返回 `{ "ok": true, "sent": 20480 }`。
+绝对路径。返回 `{ "ok": true, "sent": 20480, "total": 20480 }`。
 
-1024 字节分块入写队列，`sent` = 实际写进驱动的总字节数。**等写线程把最后一块真正写完才返回**——`sent` 是"驱动已收下"的量，不是塞入队列的量。某块写失败后同一文件余下的块直接丢弃，返回里带"已写出 x/y 字节"。
+1024 字节分块入写队列，`sent` = 实际写进驱动的总字节数。**等写线程把最后一块真正写完才返回**——`sent` 是“驱动已收下”的量，不是塞入队列的量。某块写失败后同一文件余下的块直接丢弃，返回里带“已写出 x/y 字节”。
+
+取消时返回 `ok:false` + `sent`（取消瞬间已写出的字节数下界）+ `total` + `cancelled:true` + `retryable:false` + `error`——设备可能已经收到半个文件，**不要自动重发**。
 
 ## start_logging
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `path` | string | | 传则新建/**覆盖**；不传则续写上次路径；无上次路径则 `%LOCALAPPDATA%\neoserial\logs\<时间戳>.log` |
+| `path` | string | | 传则新建/**覆盖**；不传则续写上次路径；无上次路径则 `%LOCALAPPDATA%\neoserial\logs\neoserial_<时间戳>.log` |
 
 ```json
-{ "ok": true, "path": "C:\\...\\logs\\20260820_213500.log" }
+{ "ok": true, "path": "C:\\...\\logs\\neoserial_20260820_213500.log" }
 ```
 
 存盘是**全局**的，所有连接收发进同一文件，与 GUI 的存盘开关共享状态。
@@ -220,7 +232,7 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
 
 **立即返回，序列在后台线程跑**——不等跑完。要确认进度用 `get_sequence_status` 或 `get_history_since`。
 
-同端口不并发跑两份（报"该端口序列已在运行"）。hex 解析失败的行当空数据跳过。**主动断开或拔线都会让序列立即中止**。
+同端口不并发跑两份（报"该端口序列已在运行"）。hex 解析失败的行数据体为空——若该行 `enter: true`，仍会发出行尾。**主动断开或拔线都会让序列立即中止**。
 
 ## sequence_stop
 
@@ -244,7 +256,7 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
 
 ## get_settings
 
-无参数。返回完整 `Settings` 对象（不含 `command_index.api_key`——那个 Key 在 DPAPI 加密凭据文件里，不下发）。
+无参数。返回 `{ "ok": true, "settings": { ... } }`（`settings` 为完整 `Settings` 对象，不含 `command_index.api_key`——那个 Key 在 DPAPI 加密凭据文件里，不下发）。
 
 字段清单见 [配置与文件](Settings-and-Files#settingsjson)。
 
@@ -290,14 +302,14 @@ agent 建的连接归属虚拟 label `mcp-{port}`，会在 GUI 标题栏 `+` 号
   "ok": true,
   "command": "AT+CSQ",
   "name": "信号质量查询",
-  "syntax": ["AT+CSQ", "+CSQ: <rssi>,<ber>", "OK"],
+  "syntax": "AT+CSQ\r\n+CSQ: <rssi>,<ber>\r\nOK",
   "parameters": [{ "name": "rssi", "required": true, "description": "信号强度" }],
-  "example": "AT+CSQ\\r\\n+CSQ: 21,99\\r\\nOK",
+  "example": "AT+CSQ\r\n+CSQ: 21,99\r\nOK",
   "summary": "查询信号质量",
   "manual": "SIM7600 AT指令集",
   "page_no": 52,
   "also_in": [
-    { "manual": "EC800 指令手册", "page_no": 18, "name": "...", "syntax": [...], "parameters": [...], "example": "..." }
+    { "manual": "EC800 指令手册", "page_no": 18, "name": "...", "syntax": "...", "parameters": [...], "example": "..." }
   ]
 }
 ```

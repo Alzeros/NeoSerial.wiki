@@ -1,12 +1,12 @@
 # MCP 集成
 
-NeoSerial 内嵌一个 MCP server（rmcp 3.1，streamable HTTP），让 Claude Code 这类 AI agent 直接操作串口。核心不是"给 agent 一个串口 API"，而是**agent 与人共享同一个串口连接**——agent 发的命令显示在 GUI 窗口里，人手动发的命令 agent 也能从历史里读到。
+NeoSerial 内嵌一个 MCP server（`rmcp` 3.1，`Cargo.lock` 锁定 3.4.0，streamable HTTP，支持 `2026-07-28` 协议并兼容旧客户端），让 Claude Code 这类 AI agent 直接操作串口。核心不是"给 agent 一个串口 API"，而是**agent 与人共享同一个串口连接**——agent 发的命令显示在 GUI 窗口里，人手动发的命令 agent 也能从历史里读到。
 
 - [快速接入](#快速接入)
 - [共享连接语义](#共享连接语义)
 - [多实例发现](#多实例发现)
 - [知识库指令查询](#知识库指令查询)
-- [工具调用记录](#工具调用记录)
+- [工具调用记录与活动摘要](#工具调用记录与活动摘要)
 - [MCP 设置](#mcp-设置)
 - [典型工作流](#典型工作流)
 - [排查](#排查)
@@ -15,17 +15,23 @@ NeoSerial 内嵌一个 MCP server（rmcp 3.1，streamable HTTP），让 Claude C
 
 ## 快速接入
 
-MCP server 默认随应用启动，监听 `127.0.0.1:34594/mcp`（只绑 127.0.0.1，不对外暴露）。
+MCP server 默认随应用启动，仅绑定 `127.0.0.1:34594/mcp`（不对外暴露；建议用 `127.0.0.1` 而非 `localhost`，避免个别环境把 `localhost` 解析成 `::1` 后连不上）。
 
-Claude Code 一次接入：
+Claude Code 一次接入（用户级配置，可在设置 → 扩展 → MCP 服务里按客户端与生效范围复制）：
 
 ```bash
-claude mcp add --transport http neoserial http://localhost:34594/mcp
+claude mcp add --scope user --transport http neoserial http://127.0.0.1:34594/mcp
 ```
 
-其它支持 streamable HTTP 的 MCP 客户端填同一个 URL。server name 报为 `NeoSerial`，版本号取自 crate 版本。
+其它客户端（Codex / Cursor / VS Code Copilot / 通用 Streamable HTTP 客户端）可在**设置 → 扩展 → MCP 服务**的接入向导里直接选对应客户端并复制配置片段（如 `~/.codex/config.toml`、`~/.cursor/mcp.json`、`.vscode/mcp.json`）。server name 报为 `NeoSerial`，版本号取自 crate 版本。
 
-端口不是死的：首选 34594，被占时**向上递增最多 +20** 找空闲（34594–34613；最常见占用原因是已经开着另一个 NeoSerial 实例）。实际端口写进注册表，也能在设置 → 扩展 → MCP 看到，附一键复制的接入命令。
+**协议校验与并发闸门**：
+
+- **Origin 强制校验**：服务端不设 Origin 白名单，任何带 `Origin` 头的请求一律 **403**——挡的是浏览器通过 DNS rebinding 调本机串口 MCP 的路径。原生 MCP 客户端（Claude Code / Codex / Cursor / VS Code 等）不发 Origin，照常通过；**浏览器内嵌的 MCP 客户端、网页端 agent 接不上**，只能走本机原生客户端。
+- **`2026-07-28` 协议头与 `_meta`**：走现代单请求路径时需带 `MCP-Protocol-Version` 与 `_meta` 协议字段，缺失 `_meta` 会返回 `-32602`（Invalid params）。
+- **并发上限与专用恢复配额**：普通调用并发上限 **32**；另有 **4** 个专用槽位留给轻量诊断与紧急恢复工具（`list_ports` / `get_status` / `get_sequence_status` / `disconnect` / `sequence_stop`），防止主通道占满时无法恢复。超限返回 **HTTP 429** + `Retry-After: 1`。
+
+端口不是死的：首选 34594，被占时**向上递增最多 +20** 找空闲（34594–34613；最常见占用原因是已经开着另一个 NeoSerial 实例）。实际端口写进注册表，也能在设置 → 扩展 → **MCP 服务** 看到完整服务地址，并可使用**本机服务自检**验证协议与 19 个工具列表是否就绪。
 
 ## 共享连接语义
 
@@ -75,7 +81,7 @@ NeoSerial 用 `tauri-plugin-single-instance` 阻止了"同一个 exe 双击两�
 
 - 心跳每 5s 刷新 `heartbeat_at`。
 - `connections` 是**完整快照**，connect/disconnect/被动断开后整体替换。
-- 启动时清理死 pid 条目（Windows 用 `OpenProcess` 判存活）；正常退出时注销自己。
+- 启动时清理死 pid 条目（Windows 用 `OpenProcess` 判存活）；正常退出（`cleanup_and_exit`）时会先断开所有连接（**包括 agent 建立的连接**），再停存盘并注销自己。
 - 写入是临时文件 + rename，临时文件名带 pid。多实例并发写最坏"后写者胜"丢一次更新，下一次心跳自愈。
 - 条目被并发覆盖丢失时，心跳与 `update_connections` 会**补登记**自己——最坏丢 5s 可见性，不是丢到进程重启。
 
@@ -99,11 +105,12 @@ NeoSerial 用 `tauri-plugin-single-instance` 阻止了"同一个 exe 双击两�
 
 agent 查手册**不受"参与联想的手册"勾选影响**——那个勾选是输入框联想的减噪开关，agent 应该能查到缓存里的全部。
 
-## 工具调用记录
+## 工具调用记录与活动摘要
 
 每次 MCP 工具调用（`call_tool` 的分发路径）都会进一个**进程级环形缓冲**（上限 200 条，仅内存不持久化），内容包括 `{ts, tool, args(截断 500 字符), ok, error, duration_ms}`。
 
-侧栏"**MCP 日志**"tab（默认关，设置 → 扩展 → MCP 里开）实时显示这份记录，便于排查"agent 到底干了什么"。后端写入时同时 emit `mcp-call` 广播事件，所以各窗口实时跟进。
+- **底部状态栏「AI/MCP 活动摘要」**：`mcp/activity.rs`（每端口保留最近一条结果，上限 `RECENT_PORT_LIMIT = 64`）实时推送 `mcp-activity` 事件，按当前窗口端口展示执行中的工具与耗时或最近一次结果；点击可直达「MCP 日志」tab（未启用该 tab 时跳到设置 → 扩展 → MCP 服务）。
+- **侧栏「MCP 日志」tab**（默认关，设置 → 扩展 → MCP 服务里开）：实时显示全部调用明细，后端写入时同步 emit `mcp-call` 广播事件。
 
 清空记录的方式：
 
@@ -112,15 +119,16 @@ agent 查手册**不受"参与联想的手册"勾选影响**——那个勾选�
 
 ## MCP 设置
 
-设置 → 扩展 → MCP：
+在设置 → 扩展启用/停用「MCP 服务」（修改后需重启应用），点开进入子页可配：
 
 | 项 | 说明 |
 |----|------|
-| 启动时自动启动 MCP server | 关掉后本进程不起 server、不登记注册表。改后需重启应用 |
-| 监听端口 | 首选端口，默认 34594。改后需重启 + 重新 `claude mcp add` |
-| "MCP 日志" tab 显隐 | 即时生效 |
+| 端口 | 首选端口，默认 34594，被占自动向上最多 +20。改后需重启 + 更新客户端配置 |
+| 显示 MCP 日志标签页 | 即时生效 |
+| 本机服务自检 | 向当前运行端口发送 `server/discover` 与 `tools/list`，校验 `2026-07-28` 协议、`NeoSerial` 服务名及 19 个工具（不操作串口） |
+| 客户端接入 | 选择客户端与生效范围（当前用户 / 当前项目），一键复制服务地址、命令或配置片段及验证提示词 |
 
-状态行实时显示"运行中 · 端口 N"或"未运行"。接入命令一键复制。
+状态行实时显示`服务运行中 · Streamable HTTP · 仅本机`或未运行提示，下方文本框展示完整服务地址。
 
 ## 典型工作流
 
@@ -183,8 +191,9 @@ stop_logging {}
 
 **agent 连不上**
 
-- 设置 → 扩展 → MCP 看 server 是否在跑、实际端口（被占时递增了）。
+- 设置 → 扩展 → MCP 服务看 server 是否在跑、服务地址与实际端口（被占时递增了），并可点「本机服务自检」。
 - 多实例场景下固定 URL 只命中首选端口的实例；其余按注册表里的实际端口连。
+- 若使用 `localhost` 连不上，改用 `127.0.0.1`；若通过网页/浏览器内嵌客户端访问，会因带 `Origin` 头被 403 拒绝。
 - `auto_start` 关掉了的话本进程根本没起 server。
 
 **agent 读到空响应**
